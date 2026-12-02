@@ -3,6 +3,8 @@ name: Deploy FoodAI Service
 on:
   push:
     branches: [dev]
+  pull_request:
+    branches: [dev]
   workflow_dispatch:
 
 permissions:
@@ -17,8 +19,8 @@ env:
   AWS_REGION: us-east-2
   ECR_REGISTRY: 933629770820.dkr.ecr.us-east-2.amazonaws.com
   ECR_REPOSITORY: cooppadresd-foodai
-  ECS_CLUSTER: cooppadresd-cluster
-  ECS_SERVICE: cooppadresd-foodai
+  ECS_CLUSTER: agenticwellness-cluster
+  ECS_SERVICE: agenticwellness-foodai
 
 jobs:
   test:
@@ -42,6 +44,8 @@ jobs:
         run: pytest -q
 
   deploy:
+    # A PR runs tests only. Manual deployments also use only the protected dev ref.
+    if: github.ref == 'refs/heads/dev' && github.event_name != 'pull_request'
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -52,6 +56,22 @@ jobs:
         with:
           role-to-assume: arn:aws:iam::933629770820:role/cooppadresd-gha-foodai
           aws-region: ${{ env.AWS_REGION }}
+
+      - name: Verificar destino ECS actual
+        id: target
+        shell: bash
+        run: |
+          SERVICE=$(aws ecs describe-services --cluster "$ECS_CLUSTER" --services "$ECS_SERVICE" \
+            --query 'services[0]' --output json)
+          ACTIVE_TASK=$(jq -er --arg name "$ECS_SERVICE" '
+            select(.status == "ACTIVE" and .serviceName == $name and .desiredCount > 0) | .taskDefinition
+          ' <<< "$SERVICE")
+          case "$ACTIVE_TASK" in
+            arn:aws:ecs:us-east-2:933629770820:task-definition/agenticwellness-foodai:*) ;;
+            *) echo '::error::La familia de la tarea activa no coincide con el destino FoodAI'; exit 1 ;;
+          esac
+          echo "Revisión anterior para rollback: $ACTIVE_TASK"
+          echo "task=$ACTIVE_TASK" >> "$GITHUB_OUTPUT"
 
       - name: Login ECR
         id: login-ecr
@@ -73,32 +93,21 @@ jobs:
       - name: Registrar nueva Task Definition (imagen SHA)
         id: taskdef
         shell: bash
+        env:
+          ACTIVE_TASK: ${{ steps.target.outputs.task }}
         run: |
-          TASK_DEF_JSON=$(aws ecs describe-task-definition --task-definition "${{ env.ECS_SERVICE }}" --region "${{ env.AWS_REGION }}" --query "taskDefinition" --output json)
+          TASK_DEF_JSON=$(aws ecs describe-task-definition --task-definition "$ACTIVE_TASK" --query taskDefinition --output json)
           NEW_IMAGE="${{ env.ECR_REGISTRY }}/${{ env.ECR_REPOSITORY }}:${{ github.sha }}"
-          # Motor LLM-visión (change foodai-motor-llm-vision): proveedor activo y modelos.
-          # El circuit breaker ya vive en la app (3 fallos / 300 s, defaults del Settings).
-          # Rollback sin redeploy: cambiar FOOD_AI_PROVIDER=legacy en la task def.
-          EXTRA_ENV='[{"name":"FOOD_AI_PROVIDER","value":"llm"},{"name":"FOOD_AI_LLM_PROVIDER","value":"anthropic"},{"name":"FOOD_AI_LLM_MODEL","value":"claude-haiku-4-5-20251001"},{"name":"FOOD_AI_LLM_MODEL_OPENAI","value":"gpt-4o-mini"}]'
-          # Las keys reutilizan el secret de ai-service (mismas credenciales del proveedor);
-          # el rol de ejecución ya las lee para cooppadresd-ai en este mismo patrón.
-          EXTRA_SECRETS='[{"name":"FOOD_AI_LLM_API_KEY","valueFrom":"arn:aws:secretsmanager:us-east-2:933629770820:secret:cooppadresd/ai-i55L3X:ANTHROPIC_API_KEY::"},{"name":"FOOD_AI_LLM_API_KEY_OPENAI","valueFrom":"arn:aws:secretsmanager:us-east-2:933629770820:secret:cooppadresd/ai-i55L3X:OPENAI_API_KEY::"}]'
-          # Merge declarativo (patrón de deploy-backend.yml): preserva env/secrets previos,
-          # reemplaza por nombre y evita choque env vs secret. Sin comments dentro del jq.
-          NEW_TASK_DEF_JSON=$(echo "$TASK_DEF_JSON" | jq --arg img "$NEW_IMAGE" --argjson envs "$EXTRA_ENV" --argjson secs "$EXTRA_SECRETS" '
-            .containerDefinitions[0].image = $img |
-            del(.status, .compatibilities, .taskDefinitionArn, .revision, .registeredAt, .registeredBy, .requiresAttributes) |
-            .containerDefinitions[0].environment =
-              ((.containerDefinitions[0].environment // []) as $cur |
-               (.containerDefinitions[0].secrets // []) as $cursec |
-               [$cur[] | select(. as $e | ([$envs[].name] | index($e.name)) | not)] +
-               [$envs[] | select(. as $e | ([$cursec[].name] | index($e.name)) | not)]) |
-            .containerDefinitions[0].secrets =
-              ((.containerDefinitions[0].secrets // []) as $cur |
-               [$cur[] | select(. as $e | ([$secs[].name] | index($e.name)) | not)] + $secs)
-          ')
-          echo "envs finales: $(echo "$NEW_TASK_DEF_JSON" | jq -r '[.containerDefinitions[0].environment[]?.name] | join(",")')"
-          echo "secrets finales: $(echo "$NEW_TASK_DEF_JSON" | jq -r '[.containerDefinitions[0].secrets[]?.name] | join(",")')"
+          # Preservar roles, logging, modelos y referencias de secretos de la tarea activa.
+          # No suponer que FoodAI es el primer contenedor.
+          NEW_TASK_DEF_JSON=$(jq -cer --arg img "$NEW_IMAGE" '
+            if ([.containerDefinitions[] | select(.name == "foodai")] | length) != 1 then
+              error("La tarea debe contener exactamente un contenedor foodai")
+            else
+              (.containerDefinitions[] | select(.name == "foodai").image) = $img
+              | del(.status, .compatibilities, .taskDefinitionArn, .revision, .registeredAt, .registeredBy, .requiresAttributes)
+            end
+          ' <<< "$TASK_DEF_JSON")
           REGISTERED=$(aws ecs register-task-definition --cli-input-json "$NEW_TASK_DEF_JSON" --region "${{ env.AWS_REGION }}")
           echo "arn=$(echo "$REGISTERED" | jq -r '.taskDefinition.taskDefinitionArn')" >> "$GITHUB_OUTPUT"
 
