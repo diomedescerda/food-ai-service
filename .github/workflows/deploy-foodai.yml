@@ -4,7 +4,7 @@ on:
   push:
     branches: [dev, main]
   pull_request:
-    branches: [dev]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions:
@@ -45,8 +45,8 @@ jobs:
         run: pytest -q
 
   deploy:
-    # A PR runs tests only. Manual deployments also use only the protected dev ref.
-    if: github.ref == 'refs/heads/dev' && github.event_name != 'pull_request'
+    # Los PR solo ejecutan pruebas; los despliegues usan dev o main.
+    if: (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.event_name != 'pull_request'
     needs: test
     runs-on: ubuntu-latest
     steps:
