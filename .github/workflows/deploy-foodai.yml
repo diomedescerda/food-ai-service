@@ -2,9 +2,9 @@ name: Deploy FoodAI Service
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, main]
   pull_request:
-    branches: [dev]
+    branches: [dev, main]
   workflow_dispatch:
 
 permissions:
@@ -12,15 +12,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: deploy-foodai-dev
+  group: deploy-foodai-${{ github.ref_name }}
   cancel-in-progress: false
 
 env:
   AWS_REGION: us-east-2
   ECR_REGISTRY: 933629770820.dkr.ecr.us-east-2.amazonaws.com
   ECR_REPOSITORY: cooppadresd-foodai
-  ECS_CLUSTER: agenticwellness-cluster
-  ECS_SERVICE: agenticwellness-foodai
+  # main = stack vivo (el de la revisión de Apple / producción); dev = copia aislada de desarrollo.
+  ECS_CLUSTER: ${{ github.ref_name == 'main' && 'agenticwellness-cluster' || 'agenticwellness-dev-cluster' }}
+  ECS_SERVICE: ${{ github.ref_name == 'main' && 'agenticwellness-foodai' || 'agenticwellness-dev-foodai' }}
 
 jobs:
   test:
@@ -44,8 +45,8 @@ jobs:
         run: pytest -q
 
   deploy:
-    # A PR runs tests only. Manual deployments also use only the protected dev ref.
-    if: github.ref == 'refs/heads/dev' && github.event_name != 'pull_request'
+    # Los PR solo ejecutan pruebas; los despliegues usan dev o main.
+    if: (github.ref == 'refs/heads/dev' || github.ref == 'refs/heads/main') && github.event_name != 'pull_request'
     needs: test
     runs-on: ubuntu-latest
     steps:
@@ -54,7 +55,7 @@ jobs:
       - name: Configure AWS credentials (OIDC)
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: arn:aws:iam::933629770820:role/cooppadresd-gha-foodai
+          role-to-assume: ${{ github.ref_name == 'main' && 'arn:aws:iam::933629770820:role/cooppadresd-gha-foodai' || 'arn:aws:iam::933629770820:role/agenticwellness-dev-gha-deploy' }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Verificar destino ECS actual
@@ -67,7 +68,7 @@ jobs:
             select(.status == "ACTIVE" and .serviceName == $name and .desiredCount > 0) | .taskDefinition
           ' <<< "$SERVICE")
           case "$ACTIVE_TASK" in
-            arn:aws:ecs:us-east-2:933629770820:task-definition/agenticwellness-foodai:*) ;;
+            arn:aws:ecs:us-east-2:933629770820:task-definition/${ECS_SERVICE}:*) ;;
             *) echo '::error::La familia de la tarea activa no coincide con el destino FoodAI'; exit 1 ;;
           esac
           echo "Revisión anterior para rollback: $ACTIVE_TASK"
